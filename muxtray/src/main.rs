@@ -10,10 +10,11 @@
 
 use std::{
     mem::{size_of, zeroed},
+    os::windows::process::CommandExt,
     path::PathBuf,
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicIsize, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
         Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -24,8 +25,14 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Storage::FileSystem::*,
     System::{
-        LibraryLoader::GetModuleHandleW, Power::*, Registry::*,
-        SystemInformation::GetTickCount64, Threading::CreateMutexW, IO::DeviceIoControl,
+        LibraryLoader::GetModuleHandleW,
+        Performance::{
+            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue,
+            PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+        },
+        Power::*, Registry::*,
+        SystemInformation::{GetLocalTime, GetTickCount64},
+        Threading::CreateMutexW, IO::DeviceIoControl,
     },
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -222,6 +229,7 @@ fn load_cfg() {
             Some(("boot", v)) => boot = v.trim().parse().unwrap_or(0),
             Some(("perf", v)) => st.perf = v.trim().parse().ok().filter(|p: &u8| *p <= 2),
             Some(("boost_off", v)) => st.boost_off = v.trim() == "1",
+            Some(("log", v)) => LOG_ON.store(v.trim() != "0", Ordering::Relaxed),
             _ => {}
         }
     }
@@ -238,12 +246,13 @@ fn save_cfg() {
     let _ = std::fs::write(
         p,
         format!(
-            "auto={}\npending={}\nboot={}\nperf={}\nboost_off={}\n",
+            "auto={}\npending={}\nboot={}\nperf={}\nboost_off={}\nlog={}\n",
             s.auto as u8,
             s.pending.map(|m| m.code()).unwrap_or('-'),
             boot_time(),
             s.perf.map(|p| p.to_string()).unwrap_or_else(|| "-".into()),
-            s.boost_off as u8
+            s.boost_off as u8,
+            LOG_ON.load(Ordering::Relaxed) as u8
         ),
     );
 }
@@ -274,6 +283,160 @@ fn set_autostart(on: bool) {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr());
         }
     }
+}
+
+// ---------------------------------------------------------------- hardware log
+// Replaces the old gpulog.ps1: one CSV row every 5 s with the same columns, written from a
+// background thread so a slow nvidia-smi can never stall the tray. Never panics (panic = abort).
+static LOG_ON: AtomicBool = AtomicBool::new(true);
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const LOG_HEADER: &str = "timestamp,gpu_temp_C,power_W,clock_MHz,util_pct,pstate,throttle,\
+cpu_temp_C,cpu_load_pct,cpu_fan_rpm,gpu_fan_rpm,cpu_clock_MHz";
+
+/// <exe folder>\logs (same place the PowerShell logger used), falling back to %APPDATA%\MuxTray\logs.
+fn log_dir() -> PathBuf {
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("logs"))) {
+        if std::fs::create_dir_all(&d).is_ok() {
+            return d;
+        }
+    }
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    let d = PathBuf::from(base).join("MuxTray").join("logs");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn local_now() -> SYSTEMTIME {
+    unsafe {
+        let mut t: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut t);
+        t
+    }
+}
+
+fn stamp(t: &SYSTEMTIME) -> String {
+    format!(
+        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// "temp, power, clock, util, pstate, throttle" from nvidia-smi; six empty fields if it fails
+/// (e.g. dGPU powered off in Eco mode).
+fn gpu_fields() -> String {
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=temperature.gpu,power.draw,clocks.gr,utilization.gpu,pstate,clocks_event_reasons.active",
+            "--format=csv,noheader,nounits",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(line) = s.lines().next() {
+                let line = line.trim();
+                if !line.is_empty() {
+                    return line.to_string();
+                }
+            }
+        }
+    }
+    vec![""; 6].join(", ")
+}
+
+/// Nominal CPU MHz (what "% Processor Performance" is relative to).
+fn base_mhz() -> f64 {
+    unsafe {
+        let (k, v) = (w(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), w("~MHz"));
+        let (mut d, mut sz) = (0u32, 4u32);
+        let r = RegGetValueW(
+            HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_DWORD,
+            null_mut(), (&mut d as *mut u32).cast(), &mut sz,
+        );
+        if r == ERROR_SUCCESS { d as f64 } else { 0.0 }
+    }
+}
+
+struct Pdh {
+    query: isize,
+    util: isize,
+    perf: isize,
+}
+
+fn pdh_open() -> Option<Pdh> {
+    unsafe {
+        let mut q: isize = 0;
+        if PdhOpenQueryW(null(), 0, &mut q) != 0 {
+            return None;
+        }
+        let (mut u, mut p) = (0isize, 0isize);
+        let pu = w(r"\Processor Information(_Total)\% Processor Utility");
+        let pp = w(r"\Processor Information(_Total)\% Processor Performance");
+        if PdhAddEnglishCounterW(q, pu.as_ptr(), 0, &mut u) != 0
+            || PdhAddEnglishCounterW(q, pp.as_ptr(), 0, &mut p) != 0
+        {
+            PdhCloseQuery(q);
+            return None;
+        }
+        PdhCollectQueryData(q); // first sample only primes the rate counters
+        Some(Pdh { query: q, util: u, perf: p })
+    }
+}
+
+fn pdh_value(counter: isize) -> f64 {
+    unsafe {
+        let mut v: PDH_FMT_COUNTERVALUE = zeroed();
+        if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, null_mut(), &mut v) != 0 || v.CStatus != 0 {
+            return 0.0;
+        }
+        v.Anonymous.doubleValue
+    }
+}
+
+fn start_hw_logger() {
+    std::thread::spawn(|| {
+        let pdh = pdh_open();
+        let base = base_mhz();
+        let dir = log_dir();
+        let mut cur: Option<(u32, PathBuf)> = None; // (yyyymmdd, file)
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if !LOG_ON.load(Ordering::Relaxed) {
+                continue;
+            }
+            let t = local_now();
+            let today = t.wYear as u32 * 10_000 + t.wMonth as u32 * 100 + t.wDay as u32;
+            if cur.as_ref().map(|(d, _)| *d) != Some(today) {
+                // new file at start-up and at midnight; keep appending if this minute's file exists
+                let p = dir.join(format!(
+                    "hw-{:04}{:02}{:02}-{:02}{:02}.csv", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
+                ));
+                if !p.exists() && std::fs::write(&p, format!("{LOG_HEADER}\n")).is_err() {
+                    continue; // try again next tick
+                }
+                cur = Some((today, p));
+            }
+            let (ct, cf, gf) = sensors();
+            let (load, clk) = match &pdh {
+                Some(p) => unsafe {
+                    PdhCollectQueryData(p.query);
+                    (pdh_value(p.util), pdh_value(p.perf) / 100.0 * base)
+                },
+                None => (0.0, 0.0),
+            };
+            let line = format!(
+                "{}, {}, {}, {:.0}, {}, {}, {:.0}\n",
+                stamp(&t), gpu_fields(), ct, load, cf, gf, clk
+            );
+            if let Some((_, p)) = &cur {
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(p) {
+                    use std::io::Write;
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- logic
@@ -493,6 +656,7 @@ unsafe fn show_menu() {
     }
     menu_item(m, MF_SEPARATOR, 0, "");
     menu_item(m, MF_STRING | chk(!s.boost_off), 7, "CPU boost  (untick = ~10-15\u{00B0}C cooler)");
+    menu_item(m, MF_STRING | chk(LOG_ON.load(Ordering::Relaxed)), 8, "Log temps / clocks to logs folder");
     menu_item(m, MF_SEPARATOR, 0, "");
     menu_item(m, MF_STRING | chk(s.auto), 3, "Auto: plugged in = Ultimate, battery = Optimus");
     menu_item(m, MF_STRING | chk(autostart_on()), 4, "Start with Windows");
@@ -544,6 +708,15 @@ unsafe fn show_menu() {
             } else {
                 notify("CPU boost change failed", "Windows refused the power-plan change.");
             }
+        }
+        8 => {
+            let on = !LOG_ON.load(Ordering::Relaxed);
+            LOG_ON.store(on, Ordering::Relaxed);
+            save_cfg();
+            notify(
+                if on { "Hardware logging: ON" } else { "Hardware logging: OFF" },
+                if on { "One row every 5 s in the logs folder next to MuxTray.exe." } else { "Paused. Nothing is being written." },
+            );
         }
         10..=12 => {
             let v = (cmd - 10) as u8;
@@ -651,6 +824,7 @@ fn main() {
         enforce_boost();
         refresh();
         update_tray(NIM_ADD);
+        start_hw_logger();
         SetTimer(h, T_REFRESH, 5_000, None);
         if snap().auto {
             SetTimer(h, T_AUTO, 10_000, None);
