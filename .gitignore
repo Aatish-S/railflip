@@ -1,3 +1,4 @@
 muxtray/target/
 *.exe
 logs/
+*.bak*
